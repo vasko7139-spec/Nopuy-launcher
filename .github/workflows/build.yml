@@ -1,0 +1,658 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Buat project Mini Launcher
+        run: |
+          cat > settings.gradle.kts << 'FILE_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MiniLauncher"
+          include(":app")
+          FILE_EOF
+          cat > build.gradle.kts << 'FILE_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          FILE_EOF
+          cat > gradle.properties << 'FILE_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          kotlin.code.style=official
+          FILE_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts << 'FILE_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.minilauncher"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.minilauncher"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          FILE_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'FILE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="Mini Launcher"
+                  android:theme="@style/Theme.MiniLauncher">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:stateNotNeeded="true"
+                      android:excludeFromRecents="true"
+                      android:windowSoftInputMode="stateHidden|adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".MusicListener"
+                      android:exported="true"
+                      android:label="Mini Launcher"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+
+          </manifest>
+          FILE_EOF
+          mkdir -p app/src/main/java/com/example/minilauncher
+          cat > app/src/main/java/com/example/minilauncher/MainActivity.kt << 'FILE_EOF'
+          package com.example.minilauncher
+
+          import android.app.Activity
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.Drawable
+          import android.graphics.drawable.GradientDrawable
+          import android.media.MediaMetadata
+          import android.media.session.MediaController
+          import android.media.session.MediaSessionManager
+          import android.media.session.PlaybackState
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.util.LruCache
+          import android.util.TypedValue
+          import android.view.GestureDetector
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.BaseAdapter
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.GridView
+          import android.widget.ImageButton
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextClock
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class MainActivity : Activity() {
+
+              private data class App(val label: String, val cn: ComponentName)
+
+              private var allApps: List<App> = emptyList()
+              private val shown = ArrayList<App>()
+              private val iconCache = LruCache<ComponentName, Drawable>(80)
+
+              private lateinit var frame: FrameLayout
+              private lateinit var drawer: LinearLayout
+              private lateinit var search: EditText
+              private lateinit var gridAdapter: BaseAdapter
+
+              private lateinit var musicTitle: TextView
+              private lateinit var musicArtist: TextView
+              private lateinit var controls: LinearLayout
+              private lateinit var btnPlay: ImageButton
+
+              private lateinit var sessions: MediaSessionManager
+              private lateinit var listenerCn: ComponentName
+              private var controller: MediaController? = null
+              private var musicAccess = false
+
+              private val sessionsListener =
+                  MediaSessionManager.OnActiveSessionsChangedListener { list -> pickController(list) }
+
+              private val mediaCallback = object : MediaController.Callback() {
+                  override fun onMetadataChanged(metadata: MediaMetadata?) = updateMusic()
+                  override fun onPlaybackStateChanged(state: PlaybackState?) = updateMusic()
+                  override fun onSessionDestroyed() = setController(null)
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun round(color: Int, r: Int) = GradientDrawable().apply {
+                  setColor(color)
+                  cornerRadius = dp(r).toFloat()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  listenerCn = ComponentName(this, MusicListener::class.java)
+                  sessions = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+
+                  frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+                  frame.addView(buildHome(), FrameLayout.LayoutParams(-1, -1))
+                  drawer = buildDrawer().apply { visibility = View.GONE }
+                  frame.addView(drawer, FrameLayout.LayoutParams(-1, -1))
+                  setContentView(frame)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  connectMusic()
+                  if (drawer.visibility == View.VISIBLE) loadApps()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  disconnectMusic()
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  closeDrawer()
+              }
+
+              @Deprecated("Launcher tidak boleh keluar dengan tombol back")
+              override fun onBackPressed() {
+                  if (drawer.visibility == View.VISIBLE) closeDrawer()
+              }
+
+              // ---------------------------------------------------------------- HOME
+
+              private fun buildHome(): View {
+                  val dm = resources.displayMetrics
+                  val clockPx = minOf(dm.heightPixels * 0.16f, dm.widthPixels * 0.45f)
+                  val light = Typeface.create("sans-serif-light", Typeface.NORMAL)
+
+                  fun clock(fmt: String, color: Int) = TextClock(this).apply {
+                      format12Hour = fmt
+                      format24Hour = fmt
+                      setTextSize(TypedValue.COMPLEX_UNIT_PX, clockPx)
+                      setTextColor(color)
+                      typeface = light
+                      includeFontPadding = false
+                      letterSpacing = -0.04f
+                  }
+
+                  val date = TextClock(this).apply {
+                      format12Hour = "EEEE, d MMMM"
+                      format24Hour = "EEEE, d MMMM"
+                      setTextColor(0xFF888888.toInt())
+                      textSize = 14f
+                  }
+                  val hour = clock("HH", Color.WHITE)
+                  val minute = clock("mm", 0xFF777777.toInt())
+
+                  // ---- widget musik
+                  musicTitle = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 15f
+                      setSingleLine()
+                      ellipsize = TextUtils.TruncateAt.END
+                  }
+                  musicArtist = TextView(this).apply {
+                      setTextColor(0xFF888888.toInt())
+                      textSize = 12f
+                      setSingleLine()
+                      ellipsize = TextUtils.TruncateAt.END
+                  }
+
+                  fun btn(res: Int, onClick: () -> Unit) = ImageButton(this).apply {
+                      setImageResource(res)
+                      setColorFilter(Color.WHITE)
+                      setBackgroundColor(Color.TRANSPARENT)
+                      setPadding(dp(18), dp(8), dp(18), dp(8))
+                      setOnClickListener { onClick() }
+                  }
+
+                  val prev = btn(android.R.drawable.ic_media_previous) {
+                      controller?.transportControls?.skipToPrevious()
+                  }
+                  btnPlay = btn(android.R.drawable.ic_media_pause) {
+                      val c = controller
+                      if (c?.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                          c?.transportControls?.pause()
+                      } else {
+                          c?.transportControls?.play()
+                      }
+                  }
+                  val next = btn(android.R.drawable.ic_media_next) {
+                      controller?.transportControls?.skipToNext()
+                  }
+
+                  controls = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                      addView(prev)
+                      addView(btnPlay)
+                      addView(next)
+                  }
+
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = round(0xFF1C1C1E.toInt(), 16)
+                      setPadding(dp(16), dp(14), dp(16), dp(8))
+                      addView(musicTitle)
+                      addView(musicArtist)
+                      addView(controls, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+                      setOnClickListener {
+                          try {
+                              if (!musicAccess) {
+                                  startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                              } else {
+                                  controller?.sessionActivity?.send()
+                              }
+                          } catch (e: Exception) {
+                          }
+                      }
+                  }
+
+                  // ---- dock
+                  val dock = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = round(0xFF1C1C1E.toInt(), 22)
+                      setPadding(dp(8), dp(10), dp(8), dp(10))
+                  }
+                  val pm = packageManager
+                  val dockIntents = listOf(
+                      Intent(Intent.ACTION_DIAL),
+                      Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MESSAGING),
+                      Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER),
+                      Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                  )
+                  for (intent in dockIntents) {
+                      val icon = pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                          ?.loadIcon(pm) ?: continue
+                      val iv = ImageView(this).apply {
+                          setImageDrawable(icon)
+                          background = round(0xFF2C2C2E.toInt(), 14)
+                          setPadding(dp(7), dp(7), dp(7), dp(7))
+                          setOnClickListener {
+                              try {
+                                  startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                              } catch (e: Exception) {
+                              }
+                          }
+                      }
+                      val cell = FrameLayout(this)
+                      cell.addView(iv, FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER))
+                      dock.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+                  }
+
+                  val home = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(24), dp(16), dp(24), dp(16))
+                      addView(date)
+                      addView(hour)
+                      addView(minute, LinearLayout.LayoutParams(-2, -2).apply {
+                          topMargin = -(clockPx * 0.08f).toInt()
+                      })
+                      addView(View(this@MainActivity), LinearLayout.LayoutParams(-1, 0, 1f))
+                      addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+                      addView(dock, LinearLayout.LayoutParams(-1, -2))
+                  }
+
+                  // geser ke atas = buka semua app
+                  val gd = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                      override fun onFling(
+                          e1: MotionEvent?, e2: MotionEvent?, vx: Float, vy: Float
+                      ): Boolean {
+                          if (e1 != null && e2 != null && e1.y - e2.y > dp(80) && abs(vy) > 500) {
+                              openDrawer()
+                              return true
+                          }
+                          return false
+                      }
+                  })
+                  home.setOnTouchListener { _, ev ->
+                      gd.onTouchEvent(ev)
+                      true
+                  }
+                  return home
+              }
+
+              // ------------------------------------------------------------- MUSIK
+
+              private fun connectMusic() {
+                  try {
+                      sessions.addOnActiveSessionsChangedListener(sessionsListener, listenerCn)
+                      musicAccess = true
+                      pickController(sessions.getActiveSessions(listenerCn))
+                  } catch (e: SecurityException) {
+                      musicAccess = false
+                      setController(null)
+                  }
+              }
+
+              private fun disconnectMusic() {
+                  try {
+                      sessions.removeOnActiveSessionsChangedListener(sessionsListener)
+                  } catch (e: Exception) {
+                  }
+                  controller?.unregisterCallback(mediaCallback)
+                  controller = null
+              }
+
+              private fun pickController(list: List<MediaController>?) {
+                  val best = list?.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                      ?: list?.firstOrNull()
+                  setController(best)
+              }
+
+              private fun setController(c: MediaController?) {
+                  controller?.unregisterCallback(mediaCallback)
+                  controller = c
+                  c?.registerCallback(mediaCallback)
+                  updateMusic()
+              }
+
+              private fun updateMusic() {
+                  val c = controller
+                  when {
+                      !musicAccess -> {
+                          musicTitle.text = "Aktifkan widget musik"
+                          musicArtist.text = "Ketuk, lalu izinkan Mini Launcher"
+                          controls.visibility = View.GONE
+                      }
+                      c == null -> {
+                          musicTitle.text = "Tidak ada musik"
+                          musicArtist.text = "Putar lagu di app musik"
+                          controls.visibility = View.GONE
+                      }
+                      else -> {
+                          val md = c.metadata
+                          musicTitle.text = md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Tanpa judul"
+                          musicArtist.text = md?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                              ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) ?: ""
+                          val playing = c.playbackState?.state == PlaybackState.STATE_PLAYING
+                          btnPlay.setImageResource(
+                              if (playing) android.R.drawable.ic_media_pause
+                              else android.R.drawable.ic_media_play
+                          )
+                          controls.visibility = View.VISIBLE
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------ DRAWER
+
+              private inner class Cell(ctx: Context) : LinearLayout(ctx) {
+                  val icon = ImageView(ctx)
+                  val label = TextView(ctx)
+
+                  init {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(0, dp(6), 0, dp(6))
+                      icon.background = round(0xFF1C1C1E.toInt(), 14)
+                      icon.setPadding(dp(7), dp(7), dp(7), dp(7))
+                      addView(icon, LinearLayout.LayoutParams(dp(54), dp(54)))
+                      label.setTextColor(Color.WHITE)
+                      label.textSize = 11f
+                      label.gravity = Gravity.CENTER
+                      label.setSingleLine()
+                      label.ellipsize = TextUtils.TruncateAt.END
+                      addView(label, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+                  }
+              }
+
+              private fun buildDrawer(): LinearLayout {
+                  search = EditText(this).apply {
+                      hint = "Cari app"
+                      setHintTextColor(0xFF777777.toInt())
+                      setTextColor(Color.WHITE)
+                      textSize = 18f
+                      setSingleLine()
+                      setBackgroundColor(Color.TRANSPARENT)
+                      setPadding(0, dp(8), 0, dp(12))
+                      addTextChangedListener(object : TextWatcher {
+                          override fun afterTextChanged(s: Editable?) = filter(s?.toString() ?: "")
+                          override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                          override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      })
+                      setOnEditorActionListener { _, _, _ ->
+                          shown.firstOrNull()?.let { launch(it.cn) }
+                          true
+                      }
+                  }
+
+                  gridAdapter = object : BaseAdapter() {
+                      override fun getCount() = shown.size
+                      override fun getItem(i: Int) = shown[i]
+                      override fun getItemId(i: Int) = i.toLong()
+                      override fun getView(i: Int, v: View?, p: ViewGroup?): View {
+                          val c = (v as? Cell) ?: Cell(this@MainActivity)
+                          val a = shown[i]
+                          c.label.text = a.label
+                          c.icon.setImageDrawable(iconFor(a.cn))
+                          return c
+                      }
+                  }
+
+                  val grid = GridView(this).apply {
+                      numColumns = 4
+                      verticalSpacing = dp(8)
+                      stretchMode = GridView.STRETCH_COLUMN_WIDTH
+                      setSelector(android.R.color.transparent)
+                      adapter = gridAdapter
+                      setOnItemClickListener { _, _, pos, _ -> launch(shown[pos].cn) }
+                      setOnItemLongClickListener { _, _, pos, _ ->
+                          startActivity(
+                              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                  .setData(Uri.parse("package:" + shown[pos].cn.packageName))
+                          )
+                          true
+                      }
+                  }
+
+                  return LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.BLACK)
+                      setPadding(dp(16), dp(24), dp(16), 0)
+                      addView(search, LinearLayout.LayoutParams(-1, -2))
+                      addView(View(this@MainActivity).apply { setBackgroundColor(0xFF333333.toInt()) },
+                          LinearLayout.LayoutParams(-1, 1))
+                      addView(grid, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+                      isClickable = true
+                  }
+              }
+
+              private fun iconFor(cn: ComponentName): Drawable? {
+                  iconCache.get(cn)?.let { return it }
+                  val d = try {
+                      packageManager.getActivityIcon(cn)
+                  } catch (e: Exception) {
+                      packageManager.defaultActivityIcon
+                  }
+                  iconCache.put(cn, d)
+                  return d
+              }
+
+              private fun openDrawer() {
+                  if (drawer.visibility == View.VISIBLE) return
+                  search.setText("")
+                  loadApps()
+                  drawer.visibility = View.VISIBLE
+                  drawer.translationY = frame.height.toFloat()
+                  drawer.animate().translationY(0f).setDuration(180).start()
+                  hideKeyboard()
+              }
+
+              private fun closeDrawer() {
+                  if (drawer.visibility != View.VISIBLE) return
+                  hideKeyboard()
+                  drawer.animate().translationY(frame.height.toFloat()).setDuration(160)
+                      .withEndAction {
+                          if (drawer.translationY >= frame.height.toFloat()) drawer.visibility = View.GONE
+                      }.start()
+              }
+
+              private fun loadApps() {
+                  val pm = packageManager
+                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  allApps = pm.queryIntentActivities(intent, 0)
+                      .filter { it.activityInfo.packageName != packageName }
+                      .map {
+                          App(
+                              it.loadLabel(pm).toString(),
+                              ComponentName(it.activityInfo.packageName, it.activityInfo.name)
+                          )
+                      }
+                      .sortedBy { it.label.lowercase() }
+                  filter(search.text.toString())
+              }
+
+              private fun filter(q: String) {
+                  val key = q.trim().lowercase()
+                  shown.clear()
+                  shown.addAll(
+                      if (key.isEmpty()) allApps else allApps.filter { it.label.lowercase().contains(key) }
+                  )
+                  gridAdapter.notifyDataSetChanged()
+              }
+
+              private fun launch(cn: ComponentName) {
+                  val i = Intent(Intent.ACTION_MAIN)
+                      .addCategory(Intent.CATEGORY_LAUNCHER)
+                      .setComponent(cn)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                  try {
+                      startActivity(i)
+                  } catch (e: Exception) {
+                      loadApps()
+                  }
+              }
+
+              private fun hideKeyboard() {
+                  (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+                      .hideSoftInputFromWindow(search.windowToken, 0)
+              }
+          }
+          FILE_EOF
+          mkdir -p app/src/main/java/com/example/minilauncher
+          cat > app/src/main/java/com/example/minilauncher/MusicListener.kt << 'FILE_EOF'
+          package com.example.minilauncher
+
+          import android.service.notification.NotificationListenerService
+
+          // Kosong sengaja: cukup supaya launcher bisa minta "Akses notifikasi"
+          // dan dengan itu membaca sesi media (lagu yang sedang diputar).
+          class MusicListener : NotificationListenerService()
+          FILE_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml << 'FILE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.MiniLauncher" parent="android:Theme.DeviceDefault.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:statusBarColor">@android:color/black</item>
+                  <item name="android:navigationBarColor">@android:color/black</item>
+                  <item name="android:colorBackground">@android:color/black</item>
+              </style>
+          </resources>
+          FILE_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher.xml << 'FILE_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#000000"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M54,54m-22,0a22,22 0 1,0 44,0a22,22 0 1,0 -44,0" />
+          </vector>
+          FILE_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mini-launcher-apk
+          path: app/build/outputs/apk/debug/app-debug.apk 
