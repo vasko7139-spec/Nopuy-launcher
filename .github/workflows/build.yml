@@ -140,7 +140,6 @@ jobs:
           import android.text.TextWatcher
           import android.util.LruCache
           import android.util.TypedValue
-          import android.view.GestureDetector
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
@@ -155,7 +154,6 @@ jobs:
           import android.widget.LinearLayout
           import android.widget.TextClock
           import android.widget.TextView
-          import kotlin.math.abs
 
           class MainActivity : Activity() {
 
@@ -365,19 +363,12 @@ jobs:
                   }
 
                   // geser ke atas = buka semua app
-                  val gd = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-                      override fun onFling(
-                          e1: MotionEvent?, e2: MotionEvent?, vx: Float, vy: Float
-                      ): Boolean {
-                          if (e1 != null && e2 != null && e1.y - e2.y > dp(80) && abs(vy) > 500) {
-                              openDrawer()
-                              return true
-                          }
-                          return false
-                      }
-                  })
+                  var downY = 0f
                   home.setOnTouchListener { _, ev ->
-                      gd.onTouchEvent(ev)
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> downY = ev.y
+                          MotionEvent.ACTION_UP -> if (downY - ev.y > dp(80)) openDrawer()
+                      }
                       true
                   }
                   return home
